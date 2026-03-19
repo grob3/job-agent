@@ -1,0 +1,17 @@
+{
+  "name": "job-application-agent",
+  "version": "1.0.0",
+  "description": "Automated job application agent — Gary Robinson III",
+  "main": "scripts/apply_bot.js",
+  "scripts": {
+    "setup-sheets": "node scripts/setup_sheets.js",
+    "test-bot": "node scripts/apply_bot.js --url='https://www.linkedin.com/jobs/' --mode='direct_url' --job-id='test-001'",
+    "install-browser": "npx playwright install chromium"
+  },
+  "dependencies": {
+    "playwright": "^1.42.0",
+    "googleapis": "^140.0.0",
+    "dotenv": "^16.4.5"
+  },
+  "engines": { "node": ">=18.0.0" }
+}

@@ -1,0 +1,27 @@
+version: "3.8"
+services:
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: job-agent-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    env_file:
+      - .env
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - SERPAPI_KEY=${SERPAPI_KEY}
+      - GOOGLE_SHEET_ID=${GOOGLE_SHEET_ID}
+      - GENERIC_TIMEZONE=America/New_York
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - EXECUTIONS_DATA_SAVE_ON_ERROR=all
+      - EXECUTIONS_DATA_SAVE_ON_SUCCESS=all
+      # Allows Code nodes to read env vars via $env.VARIABLE_NAME
+      - NODE_FUNCTION_ALLOW_ENV=ANTHROPIC_API_KEY,SERPAPI_KEY,GOOGLE_SHEET_ID
+    volumes:
+      - n8n_data:/home/node/.n8n
+volumes:
+  n8n_data:
+    driver: local

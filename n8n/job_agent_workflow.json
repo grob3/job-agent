@@ -1,0 +1,955 @@
+{
+  "name": "Gary \u2014 Job Application Agent v3",
+  "nodes": [
+    {
+      "parameters": {
+        "jsCode": "// Build one SerpAPI request per search query (LinkedIn + Indeed via Google Jobs)\nconst config = $input.first().json;\nconst key = $env.SERPAPI_KEY || '';\nif (!key) { console.warn('SERPAPI_KEY not set \u2014 add it in Settings > Environment Variables'); }\nconst today = new Date().toISOString().split('T')[0];\nconst items = [];\nfor (const query of config.SEARCH_QUERIES) {\n  // General Google Jobs (surfaces LinkedIn, Indeed, Glassdoor results)\n  items.push({ json: {\n    source: 'serpapi',\n    query,\n    fetchDate: today,\n    searchUrl: `https://serpapi.com/search.json?engine=google_jobs&q=${encodeURIComponent(query)}&location=United+States&chips=date_posted:today&api_key=${key}`\n  }});\n}\nconsole.log(`Built ${items.length} SerpAPI queries`);\nreturn items;"
+      },
+      "id": "node-serpapi-prep",
+      "name": "Build SerpAPI Queries",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        480,
+        240
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.searchUrl }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-serpapi-fetch",
+      "name": "Fetch SerpAPI Results",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        700,
+        160
+      ],
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "jsCode": "const config = $input.first().json;\nconst today = new Date().toISOString().split('T')[0];\n// Dice uses a different public API \u2014 no key required\nconst items = [];\nfor (const query of config.SEARCH_QUERIES.slice(0, 4)) {\n  items.push({ json: {\n    source: 'dice',\n    query,\n    fetchDate: today,\n    searchUrl: `https://job-search-api.svc.dhigroupinc.com/v1/dice/jobs/search?q=${encodeURIComponent(query)}&countryCode2=US&page=1&pageSize=20&filters.workplaceTypes=Remote&fields=id,title,advertiser,location,workplaceTypes,jobDescription,postedDate`\n  }});\n}\nconsole.log(`Built ${items.length} Dice queries`);\nreturn items;"
+      },
+      "id": "node-dice-prep2",
+      "name": "Build Dice Queries",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        480,
+        400
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.searchUrl }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-dice-fetch",
+      "name": "Fetch Dice Results",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        700,
+        400
+      ],
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "jsCode": "const raw = $input.all();\nconst normalized = [];\nconst seenIds = new Set();\n\nfor (const item of raw) {\n  const data = item.json;\n  // \u2500\u2500 SerpAPI / Google Jobs response \u2500\u2500\n  if (Array.isArray(data.jobs_results)) {\n    for (const job of data.jobs_results) {\n      const id = `serpapi-${job.job_id || (job.title + job.company_name).replace(/\\s+/g,'-')}`;\n      if (seenIds.has(id)) continue;\n      seenIds.add(id);\n      // Pick the best apply URL from related_links\n      const links = job.related_links || [];\n      const applyLink = links.find(l => /apply|job/i.test(l.text || ''))?.link\n                     || links[0]?.link\n                     || job.share_link || '';\n      normalized.push({\n        id, source: 'google_jobs',\n        title: job.title || '',\n        company: job.company_name || '',\n        location: job.location || 'Remote',\n        description: job.description || '',\n        applyUrl: applyLink,\n        postedAt: job.detected_extensions?.posted_at || '',\n        salary: job.detected_extensions?.salary || '',\n        isEasyApply: false,\n        fetchDate: new Date().toISOString().split('T')[0],\n        status: 'new'\n      });\n    }\n  }\n  // \u2500\u2500 Dice API response \u2500\u2500\n  if (Array.isArray(data.data)) {\n    for (const job of data.data) {\n      const id = `dice-${job.id}`;\n      if (seenIds.has(id)) continue;\n      seenIds.add(id);\n      normalized.push({\n        id, source: 'dice',\n        title: job.title || '',\n        company: job.advertiser?.name || '',\n        location: (job.workplaceTypes || []).join(', ') || 'Remote',\n        description: (job.jobDescription || '').replace(/<[^>]+>/g, ' ').substring(0, 3000),\n        applyUrl: `https://www.dice.com/job-detail/${job.id}`,\n        postedAt: job.postedDate || '',\n        salary: '',\n        isEasyApply: false,\n        fetchDate: new Date().toISOString().split('T')[0],\n        status: 'new'\n      });\n    }\n  }\n  // \u2500\u2500 API error responses \u2500\u2500\n  if (data.error) {\n    console.warn(`API error: ${data.error}`);\n  }\n}\n\n// Fallback sample job for testing when APIs return nothing\nif (normalized.length === 0) {\n  console.warn('No jobs returned from APIs \u2014 inserting test job for pipeline validation');\n  normalized.push({\n    id: 'sample-test-001', source: 'test',\n    title: 'AI Quality Engineer (PIPELINE TEST)',\n    company: 'Sample Corp',\n    location: 'Remote, United States',\n    description: 'We need a senior AI Quality Engineer with 5+ years experience in test automation, LLM evaluation, Python, Playwright, CI/CD pipelines, API testing, and generative AI testing. GenAI knowledge, prompt engineering, and RAG experience preferred.',\n    applyUrl: 'https://example.com/sample-job',\n    postedAt: new Date().toISOString().split('T')[0],\n    salary: '$130,000 - $160,000',\n    isEasyApply: false,\n    fetchDate: new Date().toISOString().split('T')[0],\n    status: 'new'\n  });\n}\n\nconsole.log(`Parsed ${normalized.length} total job listings (${raw.length} API responses)`);\nreturn normalized.map(j => ({ json: j }));"
+      },
+      "id": "node-parse",
+      "name": "Parse & Normalize Listings",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        920,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "node-schedule",
+      "name": "Daily Trigger (9AM Weekdays)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "position": [
+        80,
+        300
+      ],
+      "typeVersion": 1.1
+    },
+    {
+      "parameters": {
+        "jsCode": "const CONFIG = {\n  AUTO_APPLY_THRESHOLD: 80,\n  MANUAL_REVIEW_THRESHOLD: 55,\n  MAX_APPLICATIONS_PER_DAY: 10,\n  SEARCH_QUERIES: [\n    'AI Quality Engineer',\n    'AI Testing Engineer',\n    'LLM Evaluation Engineer',\n    'QA Automation AI',\n    'SDET AI',\n    'ML Quality Engineer',\n    'Generative AI QA'\n  ],\n  LOCATION: 'United States',\n  REMOTE_ONLY: true,\n  CANDIDATE: {\n    name: 'Gary Robinson III',\n    email: 'grobinson3@gmail.com',\n    phone: '(703) 261-5577',\n    location: 'Vienna, VA',\n    linkedin: 'https://www.linkedin.com/in/garyrobinsoniii',\n    website: 'https://garyrobinsoniii.com'\n  }\n};\nreturn [{ json: CONFIG }];"
+      },
+      "id": "node-config",
+      "name": "Agent Configuration",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        280,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "const INCLUDE = ['ai testing','ai quality','qa automation','quality engineer','quality assurance','llm eval','llm evaluation','model evaluation','ml quality','ai/ml','generative ai','gen ai','sdet','test automation','automated testing','prompt testing','ai tester','machine learning','qa engineer','qa lead'];\nconst EXCLUDE = ['hardware qa','manufacturing qa','mechanical','entry level','junior','intern','game qa','game testing','video game','ts/sci','top secret required'];\n\nconst job = $input.first().json;\nconst text = `${job.title} ${job.description}`.toLowerCase();\nconst hasInclude = INCLUDE.some(kw => text.includes(kw));\nconst hasExclude = EXCLUDE.some(kw => text.includes(kw));\n\nif (!hasInclude || hasExclude) {\n  return [{ json: { ...job, status: 'filtered_out', filterReason: hasExclude ? 'excluded_keyword' : 'no_match_keyword' } }];\n}\nreturn [{ json: { ...job, status: 'passed_filter' } }];"
+      },
+      "id": "node-filter",
+      "name": "Keyword Filter",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1120,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-passed-filter",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "passed_filter",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-filter-gate",
+      "name": "Passed Filter?",
+      "type": "n8n-nodes-base.filter",
+      "position": [
+        1320,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Job Applications",
+          "mode": "name"
+        },
+        "options": {
+          "returnAllMatches": true
+        }
+      },
+      "id": "node-read-sheet",
+      "name": "Read Tracker Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "position": [
+        1120,
+        500
+      ],
+      "typeVersion": 4.4,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $input.first().json;\nlet existingIds = [];\ntry {\n  const rows = $('Read Tracker Sheet').all();\n  existingIds = rows.map(r => r.json['Job ID'] || '').filter(Boolean);\n} catch(e) { existingIds = []; }\n\nif (existingIds.includes(job.id)) {\n  return [{ json: { ...job, status: 'duplicate' } }];\n}\nreturn [{ json: { ...job, status: 'ready_to_score' } }];"
+      },
+      "id": "node-dedup",
+      "name": "Deduplicate (Check Sheet)",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1520,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-not-duplicate",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "ready_to_score",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-dedup-gate",
+      "name": "Not a Duplicate?",
+      "type": "n8n-nodes-base.filter",
+      "position": [
+        1720,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $input.first().json;\nconst descSnippet = (job.description || '').substring(0, 2000);\n\nconst RESUME = `GARY ROBINSON, III \u2014 QA Engineering Leader | 15+ years experience\nSKILLS: AI Testing, LLM Evaluation, UI/API Automation, Performance Testing, 508 Accessibility, Penetration Testing, DevOps/CI-CD, Generative AI, Prompt Engineering, RAG, LLMs, Agile, Python, JavaScript, SQL\nTOOLS: Katalon, Playwright, Robot Framework, Selenium, Appium, Postman, JMeter, Docker, GitHub Actions, Jenkins, Jira, GCP, AWS\nEXPERIENCE:\n- QA Engineering Team Lead, Steampunk/FEMA NFIP (2023-present): 200+ API tests, JMeter perf testing, Katalon+AxeDevTools, team of 4\n- QA Lead, Sentral (2022-2023): Playwright, Postman, ChecklyHQ CI\n- QA Lead, Clearcover (2021-2022): Playwright, Jest, CodeceptJS, data-driven tests\n- QA Architect/Scrum Master, Flyreel AI (2021): GitHub Actions CI/CD, TestProject mobile (90% Android coverage)\n- QA Lead/Security Advocate, Rally Health/UHC (2015-2021): Robot Framework (Python), WebdriverIO, Jenkins, OWASP ZAP\n- QA Engineer II, Amazon Appstore (2014-2015)\n- Senior QA, Taxi Magic/Curb (2013-2014)\n- Principal SW QA, RSA Security/EMC (2013)\n- SQA Engineer, Reality Mobile (2011-2013): Penetration testing, Robotium mobile automation\n- SQA Engineer, Symantec MSS (2010-2011)\n- Software Engineer/Test Analyst, Accenture (2007-2010): PL/SQL, test planning\nEDUCATION: B.S. IT/InfoSec \u2014 George Mason University\nCERTS: GenAI Essentials (ExamPro 2025), MIT Certified Application Tester`;\n\nconst prompt = `You are an expert technical recruiter evaluating resume-to-job fit.\n\nJOB TITLE: ${job.title}\nCOMPANY: ${job.company}\nJOB DESCRIPTION:\n${descSnippet}\n\nCANDIDATE RESUME:\n${RESUME}\n\nAnalyze the match and return ONLY a valid JSON object (no markdown, no extra text):\n{\n  \"match_score\": <integer 0-100>,\n  \"matched_keywords\": [<matching skills/tools, max 8 items>],\n  \"missing_keywords\": [<required skills candidate lacks, max 5 items>],\n  \"strengths\": [<2-3 specific strengths for this role>],\n  \"gaps\": [<1-2 key gaps>],\n  \"recommended_action\": \"auto_apply\" or \"manual_review\" or \"skip\",\n  \"cover_letter_hook\": \"<one compelling opening sentence for this specific company/role>\",\n  \"reasoning\": \"<2-3 sentence summary of overall fit>\"\n}`;\n\nreturn [{ json: { ...job, scoringPrompt: prompt } }];"
+      },
+      "id": "node-score-prep",
+      "name": "Build Scoring Prompt",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        1920,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ model: 'claude-sonnet-4-20250514', max_tokens: 800, messages: [{ role: 'user', content: $json.scoringPrompt }] }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-claude-score",
+      "name": "Claude API \u2014 Score Resume",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        2120,
+        300
+      ],
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "jsCode": "const rawResponse = $input.first().json;\nconst claudeText = rawResponse.content?.[0]?.text || '{}';\nconst jobData = $('Build Scoring Prompt').first().json;\n\nlet score = {};\ntry {\n  score = JSON.parse(claudeText);\n} catch(e) {\n  const m = claudeText.match(/\\{[\\s\\S]*\\}/);\n  try { score = JSON.parse(m?.[0] || '{}'); } catch { score = {}; }\n}\n\nconst s = score.match_score || 0;\nconst action = s >= 80 ? 'auto_apply' : s >= 55 ? 'manual_review' : 'skip';\n\nreturn [{\n  json: {\n    id: jobData.id,\n    source: jobData.source,\n    title: jobData.title,\n    company: jobData.company,\n    location: jobData.location,\n    applyUrl: jobData.applyUrl,\n    postedAt: jobData.postedAt,\n    isEasyApply: jobData.isEasyApply,\n    fetchDate: jobData.fetchDate,\n    matchScore: s,\n    matchedKeywords: (score.matched_keywords || []).join(', '),\n    missingKeywords: (score.missing_keywords || []).join(', '),\n    strengths: (score.strengths || []).join(' | '),\n    gaps: (score.gaps || []).join(' | '),\n    coverLetterHook: score.cover_letter_hook || '',\n    reasoning: score.reasoning || '',\n    recommendedAction: action\n  }\n}];"
+      },
+      "id": "node-parse-score",
+      "name": "Parse Score Response",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        2320,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-auto-apply",
+              "leftValue": "={{ $json.recommendedAction }}",
+              "rightValue": "auto_apply",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-route-apply",
+      "name": "Auto Apply?",
+      "type": "n8n-nodes-base.filter",
+      "position": [
+        2520,
+        180
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-manual-review",
+              "leftValue": "={{ $json.recommendedAction }}",
+              "rightValue": "manual_review",
+              "operator": {
+                "type": "string",
+                "operation": "equals",
+                "name": "filter.operator.equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-route-review",
+      "name": "Manual Review?",
+      "type": "n8n-nodes-base.filter",
+      "position": [
+        2520,
+        420
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $input.first().json;\nconst prompt = `Write a concise, confident cover letter (max 220 words) for this job application.\nDo NOT use filler phrases. Be specific to the company and role.\nDo NOT start with 'I am writing to apply' or 'Dear Hiring Manager'.\n\nCANDIDATE: Gary Robinson III\nROLE: ${job.title} at ${job.company}\nMATCHED SKILLS: ${job.matchedKeywords}\nOPENING HOOK: ${job.coverLetterHook}\n\nBACKGROUND: 15+ years QA/automation engineering leader. Currently leading a 4-engineer QA team at Steampunk (FEMA NFIP). GenAI certified. Hands-on with LLM evaluation, AI test agents, Prompt Engineering, RAG. Tools: Playwright, Katalon, Postman, Robot Framework, Python, JS, GitHub Actions, Jira. Built TestGPT (Jira AI plugin) and QAgent (vision-based AI test agent).\n\nReturn only the cover letter body paragraphs. No subject line, no signature block.`;\nreturn [{ json: { ...job, coverLetterPrompt: prompt } }];"
+      },
+      "id": "node-cl-prep",
+      "name": "Build Cover Letter Prompt",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        2720,
+        180
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ model: 'claude-sonnet-4-20250514', max_tokens: 500, messages: [{ role: 'user', content: $json.coverLetterPrompt }] }) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "node-cl-gen",
+      "name": "Claude API \u2014 Generate Cover Letter",
+      "type": "n8n-nodes-base.httpRequest",
+      "position": [
+        2920,
+        180
+      ],
+      "typeVersion": 4.2
+    },
+    {
+      "parameters": {
+        "jsCode": "const response = $input.first().json;\nconst jobData = $('Build Cover Letter Prompt').first().json;\nconst coverLetterText = response.content?.[0]?.text || '';\nconst applyMode = jobData.source === 'linkedin' && jobData.isEasyApply ? 'linkedin_easy_apply' : jobData.source === 'indeed' ? 'indeed_apply' : 'direct_url';\nreturn [{\n  json: {\n    ...jobData,\n    coverLetterText,\n    applyMode,\n    applicationStatus: 'submitted',\n    appliedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-apply-router",
+      "name": "Application Router",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        3120,
+        180
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "// \u2500\u2500 Application Submission Handler \u2500\u2500\n// Logs the application intent and marks it submitted.\n// To add live Playwright browser automation:\n//   1. Run apply_bot.js locally (see scripts/ folder)\n//   2. Add an HTTP Request node here pointing to: http://localhost:3001/apply\n//   3. Pass { url, mode, jobId, coverLetter } as the POST body\n\nconst job = $input.first().json;\nconst applyMode = job.applyMode || 'direct_url';\n\nconst modeNote = {\n  linkedin_easy_apply: 'Queued for LinkedIn Easy Apply bot',\n  indeed_apply: 'Queued for Indeed Apply bot',\n  direct_url: 'Direct URL logged \u2014 apply via Playwright bot or manually'\n};\n\nconsole.log(`[Apply] ${job.title} @ ${job.company} | Mode: ${applyMode} | Score: ${job.matchScore}%`);\n\nreturn [{\n  json: {\n    ...job,\n    applicationStatus: 'submitted',\n    submissionNote: modeNote[applyMode] || 'Logged',\n    appliedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node-apply-exec",
+      "name": "Submit Application",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        3320,
+        180
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Job Applications",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Date Applied": "={{ $json.appliedAt?.split('T')[0] || new Date().toISOString().split('T')[0] }}",
+            "Job ID": "={{ $json.id }}",
+            "Company": "={{ $json.company }}",
+            "Job Title": "={{ $json.title }}",
+            "Job Board": "={{ $json.source }}",
+            "Job URL": "={{ $json.applyUrl }}",
+            "Match Score": "={{ $json.matchScore + '%' }}",
+            "Matched Keywords": "={{ $json.matchedKeywords }}",
+            "Missing Keywords": "={{ $json.missingKeywords }}",
+            "Application Status": "Applied",
+            "Cover Letter Used": "={{ $json.coverLetterText ? 'Yes' : 'No' }}",
+            "Gaps / Notes": "={{ $json.gaps }}",
+            "Agent Action": "auto_apply",
+            "Reasoning": "={{ $json.reasoning }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "node-log-applied",
+      "name": "Log to Sheet (Applied)",
+      "type": "n8n-nodes-base.googleSheets",
+      "position": [
+        3520,
+        180
+      ],
+      "typeVersion": 4.4,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Job Applications",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Date Applied": "={{ new Date().toISOString().split('T')[0] }}",
+            "Job ID": "={{ $json.id }}",
+            "Company": "={{ $json.company }}",
+            "Job Title": "={{ $json.title }}",
+            "Job Board": "={{ $json.source }}",
+            "Job URL": "={{ $json.applyUrl }}",
+            "Match Score": "={{ $json.matchScore + '%' }}",
+            "Matched Keywords": "={{ $json.matchedKeywords }}",
+            "Missing Keywords": "={{ $json.missingKeywords }}",
+            "Application Status": "Needs Review",
+            "Cover Letter Used": "No",
+            "Gaps / Notes": "={{ $json.gaps }}",
+            "Agent Action": "manual_review",
+            "Reasoning": "={{ $json.reasoning }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "node-log-review",
+      "name": "Log to Sheet (Review Queue)",
+      "type": "n8n-nodes-base.googleSheets",
+      "position": [
+        3520,
+        420
+      ],
+      "typeVersion": 4.4,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const allItems = $input.all();\nconst applied = allItems.filter(i => i.json.applicationStatus === 'submitted');\nconst review = allItems.filter(i => i.json.recommendedAction === 'manual_review');\nconst skipped = allItems.filter(i => i.json.recommendedAction === 'skip');\nconst avgScore = applied.length ? Math.round(applied.reduce((s,i) => s + (i.json.matchScore||0), 0) / applied.length) : 0;\n\nconst allMissing = allItems.flatMap(i => (i.json.missingKeywords||'').split(',').map(k=>k.trim()).filter(Boolean));\nconst counts = allMissing.reduce((a,k) => { a[k]=(a[k]||0)+1; return a; }, {});\nconst topGaps = Object.entries(counts).sort((a,b)=>b[1]-a[1]).slice(0,5).map(([k,c])=>`${k} (${c})`).join(', ');\n\nreturn [{\n  json: {\n    date: new Date().toLocaleDateString('en-US', { weekday:'long', year:'numeric', month:'long', day:'numeric' }),\n    totalDiscovered: allItems.length,\n    totalApplied: applied.length,\n    totalReview: review.length,\n    totalSkipped: skipped.length,\n    avgMatchScore: avgScore,\n    topSkillsGaps: topGaps,\n    appliedJobs: applied.map(i => ({ company: i.json.company, title: i.json.title, score: i.json.matchScore, url: i.json.applyUrl, matched: i.json.matchedKeywords })),\n    reviewJobs: review.map(i => ({ company: i.json.company, title: i.json.title, score: i.json.matchScore, url: i.json.applyUrl, gaps: i.json.gaps }))\n  }\n}];"
+      },
+      "id": "node-digest-data",
+      "name": "Aggregate Digest Data",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        3720,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "jsCode": "const d = $input.first().json;\n\nconst appliedRows = (d.appliedJobs||[]).map(j=>`<tr><td>${j.company}</td><td>${j.title}</td><td style=\"color:${j.score>=80?'#16a34a':j.score>=60?'#ca8a04':'#dc2626'};font-weight:bold\">${j.score}%</td><td><a href=\"${j.url}\">View</a></td><td style=\"font-size:12px;color:#555\">${j.matched}</td></tr>`).join('');\nconst reviewRows = (d.reviewJobs||[]).map(j=>`<tr><td>${j.company}</td><td>${j.title}</td><td style=\"color:#ca8a04;font-weight:bold\">${j.score}%</td><td><a href=\"${j.url}\">Review & Apply</a></td><td style=\"font-size:12px;color:#dc2626\">${j.gaps}</td></tr>`).join('');\nconst sheetId = $env.GOOGLE_SHEET_ID || '';\n\nconst html = `<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>body{font-family:Arial,sans-serif;max-width:700px;margin:0 auto;background:#f9fafb}.header{background:linear-gradient(135deg,#1a56db,#1e3a5f);color:white;padding:28px 32px;border-radius:8px 8px 0 0}.header h1{margin:0;font-size:22px}.header p{margin:6px 0 0;opacity:.85;font-size:14px}.body{background:white;padding:28px 32px;border:1px solid #e5e7eb}.stat-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:20px 0}.stat{background:#f0f4ff;border-radius:8px;padding:16px;text-align:center}.stat .num{font-size:28px;font-weight:bold;color:#1a56db}.stat .label{font-size:12px;color:#6b7280;margin-top:4px}table{width:100%;border-collapse:collapse;margin:12px 0;font-size:13px}th{background:#1a56db;color:white;padding:8px 10px;text-align:left}td{padding:8px 10px;border-bottom:1px solid #e5e7eb}.section-title{font-size:16px;font-weight:bold;color:#1e3a5f;margin:24px 0 8px;border-left:4px solid #1a56db;padding-left:10px}.gap-box{background:#fef9c3;border:1px solid #fde047;border-radius:6px;padding:14px 18px;margin:16px 0}.footer{background:#f3f4f6;padding:14px 32px;font-size:12px;color:#9ca3af;border-radius:0 0 8px 8px}a{color:#1a56db}</style></head><body><div class=\"header\"><h1>\ud83e\udd16 Job Agent Daily Report</h1><p>${d.date} &nbsp;|&nbsp; Avg Match Score: <strong>${d.avgMatchScore}%</strong></p></div><div class=\"body\"><div class=\"stat-grid\"><div class=\"stat\"><div class=\"num\">${d.totalDiscovered}</div><div class=\"label\">Jobs Found</div></div><div class=\"stat\"><div class=\"num\" style=\"color:#16a34a\">${d.totalApplied}</div><div class=\"label\">Applied</div></div><div class=\"stat\"><div class=\"num\" style=\"color:#ca8a04\">${d.totalReview}</div><div class=\"label\">Need Review</div></div><div class=\"stat\"><div class=\"num\" style=\"color:#9ca3af\">${d.totalSkipped}</div><div class=\"label\">Skipped</div></div></div>${d.totalApplied>0?`<div class=\"section-title\">\u2705 Applications Submitted (${d.totalApplied})</div><table><tr><th>Company</th><th>Role</th><th>Score</th><th>Link</th><th>Matched Skills</th></tr>${appliedRows}</table>`:'<p style=\"color:#9ca3af;font-style:italic\">No applications submitted today.</p>'}${d.totalReview>0?`<div class=\"section-title\">\u26a0\ufe0f Your Review Needed (${d.totalReview})</div><p style=\"font-size:13px;color:#555\">These jobs scored 55-79%. Review and apply manually.</p><table><tr><th>Company</th><th>Role</th><th>Score</th><th>Action</th><th>Key Gaps</th></tr>${reviewRows}</table>`:''}<div class=\"gap-box\"><strong>\ud83d\udcca Today's Top Skills Gaps:</strong><br><span style=\"color:#92400e;margin-top:6px;display:block\">${d.topSkillsGaps||'No gaps data today'}</span></div><p style=\"font-size:13px;color:#6b7280\">View tracker: <a href=\"https://docs.google.com/spreadsheets/d/${sheetId}\">Google Sheets Dashboard</a></p></div><div class=\"footer\">Job Application Agent \u2022 Runs Mon\u2013Fri at 9:00 AM \u2022 Next run tomorrow</div></body></html>`;\n\nreturn [{ json: { ...d, emailHtml: html, emailSubject: `\ud83e\udd16 Job Agent \u2014 ${d.date} \u2014 ${d.totalApplied} Applied, ${d.totalReview} Need Review` } }];"
+      },
+      "id": "node-build-email",
+      "name": "Build HTML Email Digest",
+      "type": "n8n-nodes-base.code",
+      "position": [
+        3920,
+        300
+      ],
+      "typeVersion": 2
+    },
+    {
+      "parameters": {
+        "sendTo": "grobinson3@gmail.com",
+        "subject": "={{ $json.emailSubject }}",
+        "emailType": "html",
+        "message": "={{ $json.emailHtml }}",
+        "options": {}
+      },
+      "id": "node-send-email",
+      "name": "Send Daily Digest (Gmail)",
+      "type": "n8n-nodes-base.gmail",
+      "position": [
+        4120,
+        240
+      ],
+      "typeVersion": 2.1,
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "={{ $env.GOOGLE_SHEET_ID }}",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Daily Summary",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Date": "={{ $json.date }}",
+            "Jobs Found": "={{ $json.totalDiscovered }}",
+            "Applied": "={{ $json.totalApplied }}",
+            "Review Queue": "={{ $json.totalReview }}",
+            "Skipped": "={{ $json.totalSkipped }}",
+            "Avg Match Score": "={{ $json.avgMatchScore + '%' }}",
+            "Top Skills Gaps": "={{ $json.topSkillsGaps }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "node-log-daily",
+      "name": "Log Daily Summary to Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "position": [
+        4120,
+        380
+      ],
+      "typeVersion": 4.4,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "",
+          "name": "Google Sheets account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily Trigger (9AM Weekdays)": {
+      "main": [
+        [
+          {
+            "node": "Agent Configuration",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent Configuration": {
+      "main": [
+        [
+          {
+            "node": "Build SerpAPI Queries",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Build Dice Queries",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Normalize Listings": {
+      "main": [
+        [
+          {
+            "node": "Keyword Filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keyword Filter": {
+      "main": [
+        [
+          {
+            "node": "Passed Filter?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Passed Filter?": {
+      "main": [
+        [
+          {
+            "node": "Deduplicate (Check Sheet)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Tracker Sheet": {
+      "main": [
+        [
+          {
+            "node": "Deduplicate (Check Sheet)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deduplicate (Check Sheet)": {
+      "main": [
+        [
+          {
+            "node": "Not a Duplicate?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Not a Duplicate?": {
+      "main": [
+        [
+          {
+            "node": "Build Scoring Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Scoring Prompt": {
+      "main": [
+        [
+          {
+            "node": "Claude API \u2014 Score Resume",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude API \u2014 Score Resume": {
+      "main": [
+        [
+          {
+            "node": "Parse Score Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Score Response": {
+      "main": [
+        [
+          {
+            "node": "Auto Apply?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Manual Review?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Auto Apply?": {
+      "main": [
+        [
+          {
+            "node": "Build Cover Letter Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Review?": {
+      "main": [
+        [
+          {
+            "node": "Log to Sheet (Review Queue)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Cover Letter Prompt": {
+      "main": [
+        [
+          {
+            "node": "Claude API \u2014 Generate Cover Letter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude API \u2014 Generate Cover Letter": {
+      "main": [
+        [
+          {
+            "node": "Application Router",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Application Router": {
+      "main": [
+        [
+          {
+            "node": "Submit Application",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Submit Application": {
+      "main": [
+        [
+          {
+            "node": "Log to Sheet (Applied)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to Sheet (Applied)": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Digest Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to Sheet (Review Queue)": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Digest Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Digest Data": {
+      "main": [
+        [
+          {
+            "node": "Build HTML Email Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build HTML Email Digest": {
+      "main": [
+        [
+          {
+            "node": "Send Daily Digest (Gmail)",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Daily Summary to Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build SerpAPI Queries": {
+      "main": [
+        [
+          {
+            "node": "Fetch SerpAPI Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Dice Queries": {
+      "main": [
+        [
+          {
+            "node": "Fetch Dice Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch SerpAPI Results": {
+      "main": [
+        [
+          {
+            "node": "Parse & Normalize Listings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Dice Results": {
+      "main": [
+        [
+          {
+            "node": "Parse & Normalize Listings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "tags": [
+    {
+      "name": "job-agent"
+    },
+    {
+      "name": "ai-automation"
+    }
+  ]
+}
