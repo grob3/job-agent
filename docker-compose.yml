@@ -1,4 +1,3 @@
-version: "3.8"
 services:
   n8n:
     image: n8nio/n8n:latest
@@ -18,6 +17,8 @@ services:
       - N8N_PROTOCOL=http
       - EXECUTIONS_DATA_SAVE_ON_ERROR=all
       - EXECUTIONS_DATA_SAVE_ON_SUCCESS=all
+      - N8N_RUNNERS_ENABLED=false
+      - N8N_RUNNERS_ALLOWED_ENV_VARS=ANTHROPIC_API_KEY,SERPAPI_KEY,GOOGLE_SHEET_ID
       # Allows Code nodes to read env vars via $env.VARIABLE_NAME
       - NODE_FUNCTION_ALLOW_ENV=ANTHROPIC_API_KEY,SERPAPI_KEY,GOOGLE_SHEET_ID
     volumes:
